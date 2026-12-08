@@ -43,6 +43,8 @@ private const val MAX_METADATA_CHARS = 512
 private const val MAX_DURATION_MS = 7L * 24 * 60 * 60 * 1000
 private const val TRACK_CACHE_MAX_ENTRIES = 256
 private const val TRACK_CACHE_TTL_MS = 10L * 60L * 1000L
+// Exceeds core's 120s pre-expiry refresh margin so refresh resolves always fetch a fresh Bandcamp page.
+private const val RESOLVE_CACHE_MIN_REMAINING_MS = 150_000L
 private const val USER_AGENT = "Mozilla/5.0 (Windows NT 11.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.6998.166 Safari/537.36"
 private val JSON = Json { ignoreUnknownKeys = true; isLenient = true }
 private val SLUG_PATTERN = Regex("[A-Za-z0-9][A-Za-z0-9_-]*")
@@ -267,7 +269,7 @@ class BandcampSource internal constructor(
         if (!config.enabled) return UserResult.Error(disabledMessage())
         val id = parseBandcampTrackUrl(trackId) ?: return UserResult.Error(invalidTrackIdMessage())
         return try {
-            val parsed = fetchParsedTrack(id) ?: return UserResult.Success(null)
+            val parsed = fetchParsedTrack(id)?.track ?: return UserResult.Success(null)
             UserResult.Success(parsed.toTrackInfo())
         } catch (e: CancellationException) {
             throw e
@@ -283,8 +285,9 @@ class BandcampSource internal constructor(
     override suspend fun resolve(track: TrackInfo, submitter: MoeMusicUser?): PlaybackResolution {
         if (!config.enabled) throw TrackUnavailableException(disabledMessage())
         val id = parseBandcampTrackUrl(track.id) ?: throw SourceFormatException()
-        val parsed = try {
-            fetchParsedTrack(id) ?: throw TrackUnavailableException(trackNotFoundMessage())
+        val entry = try {
+            fetchParsedTrack(id, minRemainingMs = RESOLVE_CACHE_MIN_REMAINING_MS)
+                ?: throw TrackUnavailableException(trackNotFoundMessage())
         } catch (e: TrackUnavailableException) {
             throw e
         } catch (e: SourceRateLimitException) {
@@ -297,19 +300,22 @@ class BandcampSource internal constructor(
             throw SourceException(requestFailedMessage(), e)
         }
 
-        val streamUrl = parsed.mp3Url ?: throw TrackUnavailableException(LocalizedText.key("error.bandcamp.no_mp3"))
-        return PlaybackResolution(PlaybackResource(streamUrl))
+        val streamUrl = entry.track.mp3Url ?: throw TrackUnavailableException(LocalizedText.key("error.bandcamp.no_mp3"))
+        return PlaybackResolution(
+            PlaybackResource(streamUrl) {
+                expiresAtEpochMs = entry.expiresAtMs
+            }
+        )
     }
 
-    private suspend fun fetchParsedTrack(id: String): BandcampParsedTrack? {
-        getCachedTrack(id)?.let { return it }
+    private suspend fun fetchParsedTrack(id: String, minRemainingMs: Long = 0L): CachedTrackEntry? {
+        getCachedTrack(id, minRemainingMs)?.let { return it }
         val html = (textFetcher ?: ::fetchText)(id) ?: return null
         val parsed = parseBandcampTrackPage(html, id) ?: throw InvalidPageFailure()
-        cacheTrack(parsed)
-        return parsed
+        return cacheTrack(parsed)
     }
 
-    private fun getCachedTrack(id: String): BandcampParsedTrack? {
+    private fun getCachedTrack(id: String, minRemainingMs: Long): CachedTrackEntry? {
         val now = clockMs()
         synchronized(trackCacheLock) {
             val cached = trackCache[id] ?: return null
@@ -317,15 +323,19 @@ class BandcampSource internal constructor(
                 trackCache.remove(id)
                 return null
             }
-            return cached.track
+            if (cached.expiresAtMs - now <= minRemainingMs) {
+                return null
+            }
+            return cached
         }
     }
 
-    private fun cacheTrack(track: BandcampParsedTrack) {
-        val expiresAtMs = clockMs() + TRACK_CACHE_TTL_MS
+    private fun cacheTrack(track: BandcampParsedTrack): CachedTrackEntry {
+        val entry = CachedTrackEntry(track, clockMs() + TRACK_CACHE_TTL_MS)
         synchronized(trackCacheLock) {
-            trackCache[track.id] = CachedTrackEntry(track, expiresAtMs)
+            trackCache[track.id] = entry
         }
+        return entry
     }
 
     private class InvalidPageFailure : IOException()

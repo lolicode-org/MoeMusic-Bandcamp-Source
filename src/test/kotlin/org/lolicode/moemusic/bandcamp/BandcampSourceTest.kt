@@ -73,6 +73,13 @@ class BandcampSourceTest {
         val playback = source.resolve(resolved.track, null)
         assertEquals(1, fetches.get(), "resolve() must reuse cached Bandcamp page without refetching HTML")
         assertEquals("https://t4.bcbits.com/stream/42/mp3-128", playback.playback.url)
+        assertEquals(1_700_000_000_000L + 600_000L, playback.playback.expiresAtEpochMs)
+
+        // Advance 8 minutes so remaining TTL (2m) falls within refresh margin -> resolve() must refetch fresh page.
+        now.addAndGet(480_000L)
+        val refreshed = source.resolve(resolved.track, null)
+        assertEquals(2, fetches.get(), "resolve() near expiry must refetch a fresh Bandcamp page")
+        assertEquals(now.get() + 600_000L, refreshed.playback.expiresAtEpochMs)
     }
 
     @Test
