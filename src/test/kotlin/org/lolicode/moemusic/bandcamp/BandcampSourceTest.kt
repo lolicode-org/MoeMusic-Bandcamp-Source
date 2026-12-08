@@ -65,6 +65,7 @@ class BandcampSourceTest {
         )
 
         assertFalse(source.supportsDeferredMetadataRefresh)
+        assertFalse(source.supportsAutoplay)
         val resolved = assertIs<IdentifierResolutionResult.Resolved>(
             source.resolveIdentifier("https://artist.bandcamp.com/track/song", null)
         )

@@ -240,6 +240,7 @@ class BandcampSource internal constructor(
     override val id: String = BandcampPlugin.SOURCE_ID
     override val displayName: LocalizedText = LocalizedText.key("source.bandcamp")
     override val supportsDeferredMetadataRefresh: Boolean = false
+    override val supportsAutoplay: Boolean = false
 
     fun updateConfig(config: BandcampConfig) {
         this.config = config
