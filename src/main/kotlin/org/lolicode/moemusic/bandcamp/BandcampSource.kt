@@ -15,10 +15,12 @@ import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import org.jsoup.Jsoup
 import org.lolicode.moemusic.api.IdentifierResolutionResult
+import org.lolicode.moemusic.api.IdentifierResolvableMusicSource
 import org.lolicode.moemusic.api.LocalizedText
 import org.lolicode.moemusic.api.MoeMusicUser
 import org.lolicode.moemusic.api.SourceException
 import org.lolicode.moemusic.api.SourceFormatException
+import org.lolicode.moemusic.api.SourceRateLimitException
 import org.lolicode.moemusic.api.TrackUnavailableException
 import org.lolicode.moemusic.api.UserResult
 import org.lolicode.moemusic.api.model.ArtistInfo
@@ -39,6 +41,8 @@ private const val MAX_TRALBUM_CHARS = 1024 * 1024
 private const val MAX_URL_CHARS = 4096
 private const val MAX_METADATA_CHARS = 512
 private const val MAX_DURATION_MS = 7L * 24 * 60 * 60 * 1000
+private const val TRACK_CACHE_MAX_ENTRIES = 256
+private const val TRACK_CACHE_TTL_MS = 10L * 60L * 1000L
 private const val USER_AGENT = "Mozilla/5.0 (Windows NT 11.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.6998.166 Safari/537.36"
 private val JSON = Json { ignoreUnknownKeys = true; isLenient = true }
 private val SLUG_PATTERN = Regex("[A-Za-z0-9][A-Za-z0-9_-]*")
@@ -200,8 +204,22 @@ private fun BandcampParsedTrack.toTrackInfo(): TrackInfo =
         }
     }
 
-class BandcampSource(initialConfig: BandcampConfig = BandcampConfig()) :
-    org.lolicode.moemusic.api.IdentifierResolvableMusicSource {
+class BandcampSource internal constructor(
+    initialConfig: BandcampConfig,
+    private val textFetcher: (suspend (String) -> String?)?,
+    private val clockMs: () -> Long,
+) : IdentifierResolvableMusicSource {
+
+    constructor(initialConfig: BandcampConfig = BandcampConfig()) : this(
+        initialConfig = initialConfig,
+        textFetcher = null,
+        clockMs = System::currentTimeMillis,
+    )
+
+    private data class CachedTrackEntry(
+        val track: BandcampParsedTrack,
+        val expiresAtMs: Long,
+    )
 
     private val client = HttpClient.newBuilder()
         .connectTimeout(Duration.ofSeconds(10))
@@ -211,11 +229,19 @@ class BandcampSource(initialConfig: BandcampConfig = BandcampConfig()) :
     @Volatile
     private var config: BandcampConfig = initialConfig
 
+    private val trackCacheLock = Any()
+    private val trackCache = object : LinkedHashMap<String, CachedTrackEntry>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedTrackEntry>?): Boolean =
+            size > TRACK_CACHE_MAX_ENTRIES
+    }
+
     override val id: String = BandcampPlugin.SOURCE_ID
     override val displayName: LocalizedText = LocalizedText.key("source.bandcamp")
+    override val supportsDeferredMetadataRefresh: Boolean = false
 
     fun updateConfig(config: BandcampConfig) {
         this.config = config
+        synchronized(trackCacheLock) { trackCache.clear() }
     }
 
     override suspend fun resolveIdentifier(
@@ -241,12 +267,14 @@ class BandcampSource(initialConfig: BandcampConfig = BandcampConfig()) :
         if (!config.enabled) return UserResult.Error(disabledMessage())
         val id = parseBandcampTrackUrl(trackId) ?: return UserResult.Error(invalidTrackIdMessage())
         return try {
-            val html = fetchText(id) ?: return UserResult.Success(null)
-            val parsed = parseBandcampTrackPage(html, id)
-                ?: return UserResult.Error(invalidResponseMessage())
+            val parsed = fetchParsedTrack(id) ?: return UserResult.Success(null)
             UserResult.Success(parsed.toTrackInfo())
         } catch (e: CancellationException) {
             throw e
+        } catch (_: SourceRateLimitException) {
+            UserResult.Error(rateLimitMessage())
+        } catch (_: InvalidPageFailure) {
+            UserResult.Error(invalidResponseMessage())
         } catch (_: Exception) {
             UserResult.Error(requestFailedMessage())
         }
@@ -256,12 +284,15 @@ class BandcampSource(initialConfig: BandcampConfig = BandcampConfig()) :
         if (!config.enabled) throw TrackUnavailableException(disabledMessage())
         val id = parseBandcampTrackUrl(track.id) ?: throw SourceFormatException()
         val parsed = try {
-            val html = fetchText(id) ?: throw TrackUnavailableException(trackNotFoundMessage())
-            parseBandcampTrackPage(html, id) ?: throw SourceException(invalidResponseMessage())
+            fetchParsedTrack(id) ?: throw TrackUnavailableException(trackNotFoundMessage())
         } catch (e: TrackUnavailableException) {
+            throw e
+        } catch (e: SourceRateLimitException) {
             throw e
         } catch (e: CancellationException) {
             throw e
+        } catch (e: InvalidPageFailure) {
+            throw SourceException(invalidResponseMessage(), e)
         } catch (e: Exception) {
             throw SourceException(requestFailedMessage(), e)
         }
@@ -269,6 +300,35 @@ class BandcampSource(initialConfig: BandcampConfig = BandcampConfig()) :
         val streamUrl = parsed.mp3Url ?: throw TrackUnavailableException(LocalizedText.key("error.bandcamp.no_mp3"))
         return PlaybackResolution(PlaybackResource(streamUrl))
     }
+
+    private suspend fun fetchParsedTrack(id: String): BandcampParsedTrack? {
+        getCachedTrack(id)?.let { return it }
+        val html = (textFetcher ?: ::fetchText)(id) ?: return null
+        val parsed = parseBandcampTrackPage(html, id) ?: throw InvalidPageFailure()
+        cacheTrack(parsed)
+        return parsed
+    }
+
+    private fun getCachedTrack(id: String): BandcampParsedTrack? {
+        val now = clockMs()
+        synchronized(trackCacheLock) {
+            val cached = trackCache[id] ?: return null
+            if (now >= cached.expiresAtMs) {
+                trackCache.remove(id)
+                return null
+            }
+            return cached.track
+        }
+    }
+
+    private fun cacheTrack(track: BandcampParsedTrack) {
+        val expiresAtMs = clockMs() + TRACK_CACHE_TTL_MS
+        synchronized(trackCacheLock) {
+            trackCache[track.id] = CachedTrackEntry(track, expiresAtMs)
+        }
+    }
+
+    private class InvalidPageFailure : IOException()
 
     private suspend fun fetchText(url: String): String? = withContext(Dispatchers.IO) {
         val uri = runCatching { URI(url) }.getOrElse { throw FetchFailure("Invalid Bandcamp URL", it) }
@@ -303,6 +363,10 @@ class BandcampSource(initialConfig: BandcampConfig = BandcampConfig()) :
             response.body().close()
             return@withContext null
         }
+        if (response.statusCode() == 429) {
+            response.body().close()
+            throw SourceRateLimitException()
+        }
         if (response.statusCode() !in 200..299) {
             response.body().close()
             throw FetchFailure("Bandcamp returned HTTP " + response.statusCode())
@@ -323,4 +387,6 @@ class BandcampSource(initialConfig: BandcampConfig = BandcampConfig()) :
     private fun invalidResponseMessage(): LocalizedText = LocalizedText.key("error.bandcamp.invalid_response")
 
     private fun requestFailedMessage(): LocalizedText = LocalizedText.key("error.bandcamp.request_failed")
+
+    private fun rateLimitMessage(): LocalizedText = LocalizedText.key("error.moemusic.source.rate_limit")
 }

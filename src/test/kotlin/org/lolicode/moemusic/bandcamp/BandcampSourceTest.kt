@@ -1,7 +1,16 @@
 package org.lolicode.moemusic.bandcamp
 
+import kotlinx.coroutines.runBlocking
+import org.lolicode.moemusic.api.IdentifierResolutionResult
+import org.lolicode.moemusic.api.SourceRateLimitException
+import org.lolicode.moemusic.api.model.TrackInfo
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertNull
 
 class BandcampSourceTest {
@@ -39,5 +48,44 @@ class BandcampSourceTest {
         assertNull(parseBandcampTrackPage("<div data-tralbum='{}'></div>", "https://evil.test/track/song"))
         assertEquals(false, hasSafeJsonNesting("[".repeat(65) + "]".repeat(65)))
         assertEquals(true, hasSafeJsonNesting("{\"value\":\"[[[\"}"))
+    }
+
+    @Test
+    fun disablesDeferredMetadataRefreshAndCachesPageBetweenSubmitAndResolve(): Unit = runBlocking {
+        val fetches = AtomicInteger(0)
+        val now = AtomicLong(1_700_000_000_000L)
+        val html = """<div data-tralbum='{"artist":"Artist","art_id":"42","current":{"title":"Album"},"trackinfo":[{"title":"Song","duration":91.5,"file":{"mp3-128":"https://t4.bcbits.com/stream/42/mp3-128"}}]}'></div>"""
+        val source = BandcampSource(
+            initialConfig = BandcampConfig(enabled = true),
+            textFetcher = {
+                fetches.incrementAndGet()
+                html
+            },
+            clockMs = { now.get() },
+        )
+
+        assertFalse(source.supportsDeferredMetadataRefresh)
+        val resolved = assertIs<IdentifierResolutionResult.Resolved>(
+            source.resolveIdentifier("https://artist.bandcamp.com/track/song", null)
+        )
+        assertEquals(1, fetches.get())
+
+        val playback = source.resolve(resolved.track, null)
+        assertEquals(1, fetches.get(), "resolve() must reuse cached Bandcamp page without refetching HTML")
+        assertEquals("https://t4.bcbits.com/stream/42/mp3-128", playback.playback.url)
+    }
+
+    @Test
+    fun rateLimitPropagatesOnResolve(): Unit = runBlocking {
+        val source = BandcampSource(
+            initialConfig = BandcampConfig(enabled = true),
+            textFetcher = { throw SourceRateLimitException() },
+            clockMs = { 1_700_000_000_000L },
+        )
+        val track = TrackInfo("https://artist.bandcamp.com/track/song", "Song", emptyList(), 60_000L) {
+            sourceId = BandcampPlugin.SOURCE_ID
+        }
+        assertFailsWith<SourceRateLimitException> { source.resolve(track, null) }
+        Unit
     }
 }
