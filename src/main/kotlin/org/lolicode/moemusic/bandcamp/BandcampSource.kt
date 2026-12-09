@@ -35,6 +35,7 @@ import java.net.http.HttpResponse
 import java.net.http.HttpTimeoutException
 import java.nio.charset.StandardCharsets
 import java.time.Duration
+import java.util.concurrent.atomic.AtomicLong
 
 private const val MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 private const val MAX_TRALBUM_CHARS = 1024 * 1024
@@ -80,8 +81,6 @@ internal data class BandcampParsedTrack(
     val artworkUrl: String?,
     val mp3Url: String?,
 )
-
-private class NotFoundFailure : IOException()
 
 private class FetchFailure(
     message: String,
@@ -231,8 +230,11 @@ class BandcampSource internal constructor(
     @Volatile
     private var config: BandcampConfig = initialConfig
 
+    private val configGeneration = AtomicLong(0L)
     private val trackCacheLock = Any()
-    private val trackCache = object : LinkedHashMap<String, CachedTrackEntry>(64, 0.75f, true) {
+    // Use insertion order and explicitly re-insert only on genuine cache hits so near-expiry rejections
+    // are not promoted to MRU.
+    private val trackCache = object : LinkedHashMap<String, CachedTrackEntry>(64, 0.75f, false) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedTrackEntry>?): Boolean =
             size > TRACK_CACHE_MAX_ENTRIES
     }
@@ -243,21 +245,27 @@ class BandcampSource internal constructor(
     override val supportsAutoplay: Boolean = false
 
     fun updateConfig(config: BandcampConfig) {
-        this.config = config
-        synchronized(trackCacheLock) { trackCache.clear() }
+        synchronized(trackCacheLock) {
+            configGeneration.incrementAndGet()
+            this.config = config
+            trackCache.clear()
+        }
     }
 
     override suspend fun resolveIdentifier(
         identifier: String,
         submitter: MoeMusicUser?,
     ): IdentifierResolutionResult {
-        if (!config.enabled) return IdentifierResolutionResult.Blocked(disabledMessage())
-        val url = parseBandcampTrackUrl(identifier.trim())
-            ?: return if (isOwnedBandcampUrl(identifier)) {
-                IdentifierResolutionResult.Blocked(unsupportedLinkMessage())
+        val input = identifier.trim()
+        val url = parseBandcampTrackUrl(input)
+        if (url == null) {
+            return if (isOwnedBandcampUrl(input)) {
+                IdentifierResolutionResult.Blocked(if (config.enabled) unsupportedLinkMessage() else disabledMessage())
             } else {
                 IdentifierResolutionResult.Pass
             }
+        }
+        if (!config.enabled) return IdentifierResolutionResult.Blocked(disabledMessage())
 
         return when (val result = getTrackInfo(url, submitter)) {
             is UserResult.Success -> result.value?.let(IdentifierResolutionResult::Resolved)
@@ -310,10 +318,19 @@ class BandcampSource internal constructor(
     }
 
     private suspend fun fetchParsedTrack(id: String, minRemainingMs: Long = 0L): CachedTrackEntry? {
+        val generation = configGeneration.get()
         getCachedTrack(id, minRemainingMs)?.let { return it }
-        val html = (textFetcher ?: ::fetchText)(id) ?: return null
-        val parsed = parseBandcampTrackPage(html, id) ?: throw InvalidPageFailure()
-        return cacheTrack(parsed)
+        val html = (textFetcher ?: ::fetchText)(id)
+        if (html == null) {
+            evictCachedTrack(id, generation)
+            return null
+        }
+        val parsed = parseBandcampTrackPage(html, id)
+        if (parsed == null) {
+            evictCachedTrack(id, generation)
+            throw InvalidPageFailure()
+        }
+        return cacheTrack(parsed, generation)
     }
 
     private fun getCachedTrack(id: String, minRemainingMs: Long): CachedTrackEntry? {
@@ -327,16 +344,28 @@ class BandcampSource internal constructor(
             if (cached.expiresAtMs - now <= minRemainingMs) {
                 return null
             }
+            trackCache.remove(id)
+            trackCache[id] = cached
             return cached
         }
     }
 
-    private fun cacheTrack(track: BandcampParsedTrack): CachedTrackEntry {
+    private fun cacheTrack(track: BandcampParsedTrack, generation: Long): CachedTrackEntry {
         val entry = CachedTrackEntry(track, clockMs() + TRACK_CACHE_TTL_MS)
         synchronized(trackCacheLock) {
-            trackCache[track.id] = entry
+            if (configGeneration.get() == generation) {
+                trackCache[track.id] = entry
+            }
         }
         return entry
+    }
+
+    private fun evictCachedTrack(id: String, generation: Long) {
+        synchronized(trackCacheLock) {
+            if (configGeneration.get() == generation) {
+                trackCache.remove(id)
+            }
+        }
     }
 
     private class InvalidPageFailure : IOException()
