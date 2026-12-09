@@ -14,6 +14,7 @@ import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import org.jsoup.Jsoup
+import org.jsoup.parser.Parser
 import org.lolicode.moemusic.api.IdentifierResolutionResult
 import org.lolicode.moemusic.api.IdentifierResolvableMusicSource
 import org.lolicode.moemusic.api.LocalizedText
@@ -43,9 +44,10 @@ private const val MAX_URL_CHARS = 4096
 private const val MAX_METADATA_CHARS = 512
 private const val MAX_DURATION_MS = 7L * 24 * 60 * 60 * 1000
 private const val TRACK_CACHE_MAX_ENTRIES = 256
-private const val TRACK_CACHE_TTL_MS = 10L * 60L * 1000L
-// Exceeds core's 120s pre-expiry refresh margin so refresh resolves always fetch a fresh Bandcamp page.
-private const val RESOLVE_CACHE_MIN_REMAINING_MS = 150_000L
+// Short local HTML page cache (5m) deduplicates submit -> play without overlapping Core's
+// playback URL TTL (10m) refresh window.
+private const val TRACK_CACHE_TTL_MS = 5L * 60L * 1000L
+private const val PLAYBACK_URL_TTL_MS = 10L * 60L * 1000L
 private const val USER_AGENT = "Mozilla/5.0 (Windows NT 11.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.6998.166 Safari/537.36"
 private val JSON = Json { ignoreUnknownKeys = true; isLenient = true }
 private val SLUG_PATTERN = Regex("[A-Za-z0-9][A-Za-z0-9_-]*")
@@ -180,7 +182,10 @@ internal fun parseBandcampTrackPage(html: String, canonicalUrl: String): Bandcam
         track["private"].isTrue() ||
         track["streaming"]?.let { (it as? JsonPrimitive)?.intOrNull == 0 } == true
     val mp3Url = if (restricted) null else {
-        track.objectValue("file")?.textValue("mp3-128")?.takeIf(::isBandcampMediaUrl)
+        track.objectValue("file")
+            ?.textValue("mp3-128")
+            ?.let { raw -> Parser.unescapeEntities(raw, false) }
+            ?.takeIf(::isBandcampMediaUrl)
     }
     return BandcampParsedTrack(
         id = id,
@@ -219,7 +224,8 @@ class BandcampSource internal constructor(
 
     private data class CachedTrackEntry(
         val track: BandcampParsedTrack,
-        val expiresAtMs: Long,
+        val fetchedAtMs: Long,
+        val cacheExpiresAtMs: Long,
     )
 
     private val client = HttpClient.newBuilder()
@@ -232,9 +238,7 @@ class BandcampSource internal constructor(
 
     private val configGeneration = AtomicLong(0L)
     private val trackCacheLock = Any()
-    // Use insertion order and explicitly re-insert only on genuine cache hits so near-expiry rejections
-    // are not promoted to MRU.
-    private val trackCache = object : LinkedHashMap<String, CachedTrackEntry>(64, 0.75f, false) {
+    private val trackCache = object : LinkedHashMap<String, CachedTrackEntry>(64, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedTrackEntry>?): Boolean =
             size > TRACK_CACHE_MAX_ENTRIES
     }
@@ -295,7 +299,7 @@ class BandcampSource internal constructor(
         if (!config.enabled) throw TrackUnavailableException(disabledMessage())
         val id = parseBandcampTrackUrl(track.id) ?: throw SourceFormatException()
         val entry = try {
-            fetchParsedTrack(id, minRemainingMs = RESOLVE_CACHE_MIN_REMAINING_MS)
+            fetchParsedTrack(id)
                 ?: throw TrackUnavailableException(trackNotFoundMessage())
         } catch (e: TrackUnavailableException) {
             throw e
@@ -312,14 +316,14 @@ class BandcampSource internal constructor(
         val streamUrl = entry.track.mp3Url ?: throw TrackUnavailableException(LocalizedText.key("error.bandcamp.no_mp3"))
         return PlaybackResolution(
             PlaybackResource(streamUrl) {
-                expiresAtEpochMs = entry.expiresAtMs
+                expiresAtEpochMs = entry.fetchedAtMs + PLAYBACK_URL_TTL_MS
             }
         )
     }
 
-    private suspend fun fetchParsedTrack(id: String, minRemainingMs: Long = 0L): CachedTrackEntry? {
+    private suspend fun fetchParsedTrack(id: String): CachedTrackEntry? {
         val generation = configGeneration.get()
-        getCachedTrack(id, minRemainingMs)?.let { return it }
+        getCachedTrack(id)?.let { return it }
         val html = (textFetcher ?: ::fetchText)(id)
         if (html == null) {
             evictCachedTrack(id, generation)
@@ -333,25 +337,25 @@ class BandcampSource internal constructor(
         return cacheTrack(parsed, generation)
     }
 
-    private fun getCachedTrack(id: String, minRemainingMs: Long): CachedTrackEntry? {
+    private fun getCachedTrack(id: String): CachedTrackEntry? {
         val now = clockMs()
         synchronized(trackCacheLock) {
             val cached = trackCache[id] ?: return null
-            if (now >= cached.expiresAtMs) {
+            if (now >= cached.cacheExpiresAtMs) {
                 trackCache.remove(id)
                 return null
             }
-            if (cached.expiresAtMs - now <= minRemainingMs) {
-                return null
-            }
-            trackCache.remove(id)
-            trackCache[id] = cached
             return cached
         }
     }
 
     private fun cacheTrack(track: BandcampParsedTrack, generation: Long): CachedTrackEntry {
-        val entry = CachedTrackEntry(track, clockMs() + TRACK_CACHE_TTL_MS)
+        val now = clockMs()
+        val entry = CachedTrackEntry(
+            track = track,
+            fetchedAtMs = now,
+            cacheExpiresAtMs = now + TRACK_CACHE_TTL_MS,
+        )
         synchronized(trackCacheLock) {
             if (configGeneration.get() == generation) {
                 trackCache[track.id] = entry

@@ -59,7 +59,7 @@ class BandcampSourceTest {
     fun disablesDeferredMetadataRefreshAndCachesPageBetweenSubmitAndResolve(): Unit = runBlocking {
         val fetches = AtomicInteger(0)
         val now = AtomicLong(1_700_000_000_000L)
-        val html = """<div data-tralbum='{"artist":"Artist","art_id":"42","current":{"title":"Album"},"trackinfo":[{"title":"Song","duration":91.5,"file":{"mp3-128":"https://t4.bcbits.com/stream/42/mp3-128"}}]}'></div>"""
+        val html = """<div data-tralbum='{"artist":"Artist","art_id":"42","current":{"title":"Album"},"trackinfo":[{"title":"Song","duration":91.5,"file":{"mp3-128":"https://t4.bcbits.com/stream/42/mp3-128?p=0&amp;ts=1&amp;token=abc"}}]}'></div>"""
         val source = BandcampSource(
             initialConfig = BandcampConfig(enabled = true),
             textFetcher = {
@@ -78,13 +78,13 @@ class BandcampSourceTest {
 
         val playback = source.resolve(resolved.track, null)
         assertEquals(1, fetches.get(), "resolve() must reuse cached Bandcamp page without refetching HTML")
-        assertEquals("https://t4.bcbits.com/stream/42/mp3-128", playback.playback.url)
+        assertEquals("https://t4.bcbits.com/stream/42/mp3-128?p=0&ts=1&token=abc", playback.playback.url)
         assertEquals(1_700_000_000_000L + 600_000L, playback.playback.expiresAtEpochMs)
 
-        // Advance 8 minutes so remaining TTL (2m) falls within refresh margin -> resolve() must refetch fresh page.
-        now.addAndGet(480_000L)
+        // Advance past the 5-minute local HTML cache TTL -> resolve() fetches a fresh page before core's 10m TTL refresh.
+        now.addAndGet(300_000L)
         val refreshed = source.resolve(resolved.track, null)
-        assertEquals(2, fetches.get(), "resolve() near expiry must refetch a fresh Bandcamp page")
+        assertEquals(2, fetches.get(), "resolve() after local page cache expiry must refetch a fresh Bandcamp page")
         assertEquals(now.get() + 600_000L, refreshed.playback.expiresAtEpochMs)
     }
 
