@@ -28,6 +28,7 @@ import org.lolicode.moemusic.api.model.ArtistInfo
 import org.lolicode.moemusic.api.model.PlaybackResolution
 import org.lolicode.moemusic.api.model.PlaybackResource
 import org.lolicode.moemusic.api.model.TrackInfo
+import org.slf4j.LoggerFactory
 import java.io.IOException
 import java.net.URI
 import java.net.http.HttpClient
@@ -243,6 +244,8 @@ class BandcampSource internal constructor(
             size > TRACK_CACHE_MAX_ENTRIES
     }
 
+    private val logger = LoggerFactory.getLogger(BandcampSource::class.java)
+
     override val id: String = BandcampPlugin.SOURCE_ID
     override val displayName: LocalizedText = LocalizedText.key("source.bandcamp")
     override val supportsDeferredMetadataRefresh: Boolean = false
@@ -286,11 +289,13 @@ class BandcampSource internal constructor(
             UserResult.Success(parsed.toTrackInfo())
         } catch (e: CancellationException) {
             throw e
-        } catch (_: SourceRateLimitException) {
+        } catch (e: SourceRateLimitException) {
+            logger.warn("Bandcamp getTrackInfo rate-limited for '{}': {}", id, e.cause?.message ?: e.message)
             UserResult.Error(rateLimitMessage())
         } catch (_: InvalidPageFailure) {
             UserResult.Error(invalidResponseMessage())
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            logger.warn("Bandcamp getTrackInfo failed for '{}': {}", id, e.message)
             UserResult.Error(requestFailedMessage())
         }
     }
@@ -409,7 +414,7 @@ class BandcampSource internal constructor(
         }
         if (response.statusCode() == 429) {
             response.body().close()
-            throw SourceRateLimitException()
+            throw SourceRateLimitException(FetchFailure("Bandcamp HTTP 429 on ${uri.host}${uri.path}"))
         }
         if (response.statusCode() !in 200..299) {
             response.body().close()
